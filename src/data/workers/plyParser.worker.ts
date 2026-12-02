@@ -69,11 +69,17 @@ function parse(buffer: ArrayBuffer) {
   const pb = find('blue', 'b', 'diffuse_blue');
   const pc = find('confidence', 'quality', 'scalar_confidence');
   const pi = find('intensity', 'scalar_intensity');
+  // 3D Gaussian Splat PLYs (3DGS): color is the DC spherical-harmonic term,
+  // opacity is stored as a logit. Used only when plain RGB is absent.
+  const sh0 = find('f_dc_0'), sh1 = find('f_dc_1'), sh2 = find('f_dc_2');
+  const pop = find('opacity');
+  const hasSH = !!(sh0 && sh1 && sh2);
+  const splatConf = !pc && !!pop;
   if (!px || !py || !pz) throw new Error('PLY is missing x/y/z');
 
   const positions = new Float32Array(vertexCount * 3);
   const colors = new Uint8Array(vertexCount * 3);
-  const confidence = pc ? new Float32Array(vertexCount) : undefined;
+  const confidence = pc || splatConf ? new Float32Array(vertexCount) : undefined;
   const intensity = pi ? new Float32Array(vertexCount) : undefined;
   const hasColor = !!(pr && pg && pb);
 
@@ -95,8 +101,12 @@ function parse(buffer: ArrayBuffer) {
         colors[v * 3] = clamp255(f[idx(pr)], pr!.type);
         colors[v * 3 + 1] = clamp255(f[idx(pg)], pg!.type);
         colors[v * 3 + 2] = clamp255(f[idx(pb)], pb!.type);
+      } else if (hasSH) {
+        colors[v * 3] = shToByte(f[idx(sh0)]);
+        colors[v * 3 + 1] = shToByte(f[idx(sh1)]);
+        colors[v * 3 + 2] = shToByte(f[idx(sh2)]);
       } else colors.fill(200, v * 3, v * 3 + 3);
-      if (confidence) confidence[v] = f[idx(pc)];
+      if (confidence) confidence[v] = pc ? f[idx(pc)] : sigmoid(f[idx(pop)]);
       if (intensity) intensity[v] = f[idx(pi)];
       v++;
     }
@@ -111,8 +121,14 @@ function parse(buffer: ArrayBuffer) {
         colors[v * 3] = clamp255(readAs(dv, base + pr!.offset, pr!.type), pr!.type);
         colors[v * 3 + 1] = clamp255(readAs(dv, base + pg!.offset, pg!.type), pg!.type);
         colors[v * 3 + 2] = clamp255(readAs(dv, base + pb!.offset, pb!.type), pb!.type);
+      } else if (hasSH) {
+        colors[v * 3] = shToByte(readAs(dv, base + sh0!.offset, sh0!.type));
+        colors[v * 3 + 1] = shToByte(readAs(dv, base + sh1!.offset, sh1!.type));
+        colors[v * 3 + 2] = shToByte(readAs(dv, base + sh2!.offset, sh2!.type));
       } else colors.fill(200, v * 3, v * 3 + 3);
-      if (confidence) confidence[v] = readAs(dv, base + pc!.offset, pc!.type);
+      if (confidence) {
+        confidence[v] = pc ? readAs(dv, base + pc.offset, pc.type) : sigmoid(readAs(dv, base + pop!.offset, pop!.type));
+      }
       if (intensity) intensity[v] = readAs(dv, base + pi!.offset, pi!.type);
     }
   } else {
@@ -157,4 +173,13 @@ function clamp255(v: number, type: PlyType): number {
   // float color channels are usually 0..1; integer channels already 0..255
   const scaled = type === 'float' || type === 'float32' || type === 'double' || type === 'float64' ? v * 255 : v;
   return Math.max(0, Math.min(255, Math.round(scaled)));
+}
+
+// 3DGS: rgb = 0.5 + C0 * f_dc, with C0 the zeroth-order SH constant
+const SH_C0 = 0.28209479177387814;
+function shToByte(f: number): number {
+  return Math.max(0, Math.min(255, Math.round((0.5 + SH_C0 * f) * 255)));
+}
+function sigmoid(x: number): number {
+  return 1 / (1 + Math.exp(-x));
 }
